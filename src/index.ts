@@ -142,7 +142,10 @@ function renderDashboardHtml(): string {
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Content-Security-Policy', 'frame-ancestors *');
+  res.setHeader('X-Frame-Options', 'ALLOWALL');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -200,6 +203,28 @@ const server = http.createServer(async (req, res) => {
             magnitude: 90.0,
             telemetryData: `GUILD_SYNC [${evt.gameId.toUpperCase()}]: ${evt.summary}`,
             source: 'Multi-Game Guild Hub (3023)'
+          })
+        }).catch(() => {});
+
+        // Forward kinetic pulse to Arcade City (3014)
+        fetch('http://127.0.0.1:3014/api/fleet/arcade-city/stomp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pedalForce: 92.5,
+            sourceNode: `guild-${evt.gameId}`,
+            pulseTag: `GUILD_SYNC_${evt.gameId.toUpperCase()}`
+          })
+        }).catch(() => {});
+
+        // Arbitrate Game Master Quest Progress
+        fetch('http://127.0.0.1:3014/api/fleet/gamemaster/progress-quest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            actionType: 'GUILD_SYNC',
+            value: 1,
+            context: { gameId: evt.gameId, pilot: evt.pilot, xp: evt.xpAwarded }
           })
         }).catch(() => {});
         res.writeHead(200, { 'Content-Type': 'application/json' });

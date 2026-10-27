@@ -72,9 +72,9 @@ export class GuildManager {
         name: 'ARGON // 3D Compound Simulator',
         subtitle: 'Argon-18 Atomic Harvester & Noble-Gas Synthesis',
         genre: '3D Molecular Synthesis Arena',
-        port: 3016,
-        endpoint: 'http://localhost:3016',
-        healthPath: '/',
+        port: 3014,
+        endpoint: 'http://localhost:3014/argon',
+        healthPath: '/argon',
         color: '#a855f7',
         icon: '⚛️',
         activePlayers: 3,
@@ -134,16 +134,16 @@ export class GuildManager {
       },
       {
         id: 'phaser-arcade',
-        name: 'Aetherium Nexus // Phaser Arcade',
-        subtitle: '2D Retro-Cyber Phaser 3 & Hono Arcade',
-        genre: '2D Fast-Paced Arcade',
+        name: 'Aetherium Nexus // Cyber Pulse Defender',
+        subtitle: 'Phaser 3.87 Cyber Shmup & 40Hz Stomp Bomb',
+        genre: '2D Fast-Paced Retro Shmup',
         port: 3021,
         endpoint: 'http://localhost:3021',
         healthPath: '/api/health',
-        color: '#6366f1',
-        icon: '🕹️',
-        activePlayers: 2,
-        description: '2D Phaser 3 arcade experience with Hono server leaderboard hooks and Devvit cross-platform compatibility.'
+        color: '#22d3ee',
+        icon: '🚀',
+        activePlayers: 4,
+        description: 'Pilot the cyber-interceptor, battle waves of glitch drones, collect phonon crystals, and detonate 120N kinetic stomp bombs cascading into Arcade City.'
       },
       {
         id: 'iridescents',
@@ -157,6 +157,45 @@ export class GuildManager {
         icon: '💎',
         activePlayers: 5,
         description: 'Prismatic tech-noir codex mapping the five sovereign vessels into interactive 3D and AR camera overlays.'
+      },
+      {
+        id: 'familiar-feels',
+        name: 'Familiar Feels // Animus Lattice',
+        subtitle: 'Lattice v4.7 Topology & Optic Nerve Scanner',
+        genre: 'Active Network Topology & Signal Diagnostics',
+        port: 3026,
+        endpoint: 'http://localhost:3026',
+        healthPath: '/api/health',
+        color: '#8b5cf6',
+        icon: '📡',
+        activePlayers: 3,
+        description: 'Real-time diagnostic topology, signal chain monitoring, Optic Nerve radar scanline decoder, and bidirectional transceiver for Aetherium operators.'
+      },
+      {
+        id: 'aether-grow',
+        name: 'AetherGrow // DataSnoop Engine',
+        subtitle: 'Enterprise Telemetry & Statistical Stream',
+        genre: 'Telemetry Analytics & Anomaly Detection',
+        port: 3028,
+        endpoint: 'http://localhost:3028',
+        healthPath: '/api/health',
+        color: '#10b981',
+        icon: '📈',
+        activePlayers: 4,
+        description: 'Multi-stream statistical telemetry engine, diurnal sinusoidal oscillation modeling, real-time APM anomaly detection, and Firestore cloud synchronization.'
+      },
+      {
+        id: 'seedlands',
+        name: 'Seedlands // Claude Fable HD',
+        subtitle: "Monica's Claude Fable Procedural Exploration Sim",
+        genre: 'Procedural Open-World Tactical Exploration',
+        port: 3029,
+        endpoint: 'http://localhost:3029',
+        healthPath: '/api/health',
+        color: '#f59e0b',
+        icon: '🗺️',
+        activePlayers: 6,
+        description: 'Text-seed driven procedural terrain synthesizer, Ancient Anomaly cartography, monster den warfare, outpost settlements, and autonomous simulation AI.'
       }
     ];
 
@@ -169,7 +208,7 @@ export class GuildManager {
       username: 'Adrian Moller',
       callsign: 'AETH-PRIME',
       rank: 'Sovereign Architect',
-      xp: 14850,
+      xp: 15450,
       roles: ['Guild Master', 'Fleet Architect', 'Navigator'],
       joinedAt: new Date().toISOString(),
       gameProfiles: {
@@ -181,7 +220,10 @@ export class GuildManager {
         'infin8': 'Loreweaver',
         'reality-engine': 'Pod-Captain-10',
         'phaser-arcade': 'Nexus-Ace',
-        'iridescents': 'Vessel-Prime'
+        'iridescents': 'Vessel-Prime',
+        'familiar-feels': 'Lattice-Overseer',
+        'aether-grow': 'DataSnoop-Overseer',
+        'seedlands': 'Fable-Cartographer'
       }
     });
 
