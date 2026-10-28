@@ -1,3 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 import http from 'node:http';
 import { GuildManager } from './guild.js';
 
@@ -24,7 +30,7 @@ function renderDashboardHtml(): string {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AETHERIUM // Multi-Game Guild & Arcade Command Deck</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="/vendor/tailwindcss.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
   <style>
     body { background: #020617; color: #f8fafc; font-family: 'JetBrains Mono', monospace; }
@@ -153,6 +159,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   const url = (req.url || '/').split('?')[0];
+
+  if (url.startsWith('/vendor/')) {
+    const filePath = path.join(__dirname, '..', 'public', url);
+    if (fs.existsSync(filePath)) {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      return fs.createReadStream(filePath).pipe(res);
+    }
+  }
 
   if (url === '/api/health' || url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
