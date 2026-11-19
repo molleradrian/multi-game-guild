@@ -1,3 +1,14 @@
+import {
+  CrossGameInventoryItem,
+  InventoryCategory,
+  TelemetryEventType,
+  VesselStatus,
+  WorldbuildingPillar,
+  WorldbuildingTelemetryEvent,
+} from 'aetherium-shared-types';
+import { TelemetryBus, SubscriptionFilter, HttpCallbackSubscription } from './telemetry-bus.js';
+import { TelemetryPersistence } from './persistence.js';
+
 export interface GuildMember {
   id: string;
   username: string;
@@ -9,6 +20,7 @@ export interface GuildMember {
   gameProfiles: Record<string, string>; // gameId -> in-game callsign/rank
 }
 
+// Vessel-specific game registry extends the shared VesselRegistryEntry with genre and description
 export interface GuildGame {
   id: string;
   name: string;
@@ -20,26 +32,74 @@ export interface GuildGame {
   color: string;
   icon: string;
   activePlayers: number;
-  status?: 'ONLINE' | 'STANDBY';
+  status?: VesselStatus;
   description: string;
 }
 
-export interface CrossGameTelemetryEvent {
-  id: string;
+// Vessel-specific telemetry event extends the shared WorldbuildingTelemetryEvent
+// with guild-specific fields while maintaining compatibility
+export interface CrossGameTelemetryEvent extends Omit<WorldbuildingTelemetryEvent, 'sourceVessel' | 'sourcePort' | 'telemetryData' | 'magnitude' | 'pillar'> {
   gameId: string;
-  pilot: string;
-  eventType: string;
-  summary: string;
-  xpAwarded: number;
-  timestamp: string;
+  pillar: WorldbuildingPillar;
 }
+
+// Maps game IDs to their primary Worldbuilding Pillar for event routing
+const gamePillarMap: Record<string, WorldbuildingPillar> = {
+  'mazelet': 'CROSS_PLATFORM_3D',
+  'sky-metropolis': 'CROSS_PLATFORM_3D',
+  'argon-simulator': 'CROSS_PLATFORM_3D',
+  'observx': 'AUTONOMOUS_AGENTS',
+  'rezona': 'CROSS_PLATFORM_3D',
+  'infin8': 'AUTONOMOUS_AGENTS',
+  'reality-engine': 'CROSS_PLATFORM_3D',
+  'phaser-arcade': 'CROSS_PLATFORM_3D',
+  'iridescents': 'VISUAL_EFFECTS',
+  'familiar-feels': 'MEMORY_KNOWLEDGE',
+  'aether-grow': 'MEMORY_KNOWLEDGE',
+  'seedlands': 'CROSS_PLATFORM_3D',
+};
 
 export class GuildManager {
   private members: Map<string, GuildMember> = new Map();
   private games: Map<string, GuildGame> = new Map();
   private telemetryFeed: CrossGameTelemetryEvent[] = [];
+  private inventory: Map<string, CrossGameInventoryItem> = new Map();
+  private bus: TelemetryBus;
+  private persistence: TelemetryPersistence;
 
   constructor() {
+    this.bus = new TelemetryBus();
+    this.persistence = new TelemetryPersistence();
+    this.persistence.init();
+
+    // Wire persistence callback to telemetry bus
+    this.bus.setPersistenceCallback((event) => {
+      this.persistence.insertEvent({
+        id: event.id,
+        timestamp: event.timestamp,
+        sourceVessel: event.sourceVessel,
+        sourcePort: event.sourcePort,
+        eventType: event.eventType,
+        summary: event.summary,
+        telemetryData: event.telemetryData,
+        magnitude: event.magnitude,
+        gameId: event.gameId,
+        pilot: event.pilot,
+        xpAwarded: event.xpAwarded,
+        pillar: event.pillar,
+      });
+    });
+
+    // Wire callback subscription storage
+    this.bus.setCallbackStoreCallback((sub) => {
+      this.persistence.insertSubscription({
+        id: sub.id,
+        vesselId: sub.vesselId,
+        callbackUrl: sub.callbackUrl,
+        subscribedPillars: sub.filter.pillars?.map((p: WorldbuildingPillar) => p) || [],
+        subscribedEventTypes: sub.filter.eventTypes?.map((e: TelemetryEventType) => e) || [],
+      });
+    });
     const defaultGames: GuildGame[] = [
       {
         id: 'mazelet',
@@ -234,6 +294,41 @@ export class GuildManager {
       summary: 'Linked Sky Metropolis (3015) with Mazelet Open World (3014) and Argon Simulator (3016).',
       xpAwarded: 500
     });
+
+    // Default Starting Inventory
+    this.addInventoryItem({
+      id: 'inv-biomass-01',
+      name: 'Seedlands Ancient Spore Clust',
+      category: 'botany',
+      quantity: 5,
+      quality: 'High Purity',
+      sourceGame: 'seedlands',
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  public getInventory(): CrossGameInventoryItem[] {
+    return Array.from(this.inventory.values());
+  }
+
+  public addInventoryItem(item: CrossGameInventoryItem): CrossGameInventoryItem {
+    const existing = this.inventory.get(item.id);
+    if (existing) {
+      existing.quantity += item.quantity;
+      return existing;
+    }
+    this.inventory.set(item.id, item);
+    return item;
+  }
+
+  public consumeItem(itemId: string, quantity: number): boolean {
+    const existing = this.inventory.get(itemId);
+    if (!existing || existing.quantity < quantity) return false;
+    existing.quantity -= quantity;
+    if (existing.quantity <= 0) {
+      this.inventory.delete(itemId);
+    }
+    return true;
   }
 
   public registerGame(game: GuildGame): void {
@@ -252,10 +347,13 @@ export class GuildManager {
     return Array.from(this.members.values());
   }
 
-  public recordTelemetry(evt: Omit<CrossGameTelemetryEvent, 'id' | 'timestamp'>): CrossGameTelemetryEvent {
+  public recordTelemetry(evt: Omit<CrossGameTelemetryEvent, 'id' | 'timestamp' | 'pillar'>): CrossGameTelemetryEvent {
+    // Route to pillar based on gameId
+    const pillar = gamePillarMap[evt.gameId] || 'MEMORY_KNOWLEDGE';
     const entry: CrossGameTelemetryEvent = {
       id: `guild-evt-${Date.now().toString().slice(-6)}`,
       timestamp: new Date().toISOString(),
+      pillar,
       ...evt
     };
     this.telemetryFeed.unshift(entry);
@@ -265,10 +363,700 @@ export class GuildManager {
     if (m && evt.xpAwarded) {
       m.xp += evt.xpAwarded;
     }
+
+    // Dispatch through telemetry bus with pillar-based routing
+    this.bus.routeToPillar(pillar, entry);
+
     return entry;
   }
 
   public getTelemetryFeed(): CrossGameTelemetryEvent[] {
     return this.telemetryFeed;
+  }
+
+  /**
+   * Get the telemetry bus instance for WebSocket initialization and subscription management.
+   */
+  public getTelemetryBus(): TelemetryBus {
+    return this.bus;
+  }
+
+  /**
+   * Resolve the pillar for a game ID.
+   */
+  public resolvePillar(gameId: string): WorldbuildingPillar {
+    return gamePillarMap[gameId] || 'MEMORY_KNOWLEDGE';
+  }
+
+  // ============================================================================
+  // Cross-Pillar Endpoints — Phase 4
+  // ============================================================================
+
+  /**
+   * Codex asset catalog — stores shader, audio, and biological assets.
+   * Contract: VFX → Memory (Section 4.5)
+   */
+  private codexAssets: Array<{
+    id: string;
+    assetType: string;
+    shaderCode?: string;
+    metadata: Record<string, unknown>;
+    sourceVessel: string;
+    timestamp: string;
+  }> = [];
+
+  /**
+   * Canon lore entries — provides context for quest generation.
+   * Contract: Memory → Agents (Section 4.4)
+   */
+  private canonLore: Array<{
+    id: string;
+    title: string;
+    text: string;
+    category: string;
+    timestamp: string;
+  }> = [
+    {
+      id: 'lore-001',
+      title: 'Sovereign Navigation Axiom',
+      text: 'To chart the boundless coordinates of the Aether is to recognize that spatial navigation is merely the external projection of an untethered sovereign consciousness.',
+      category: 'navigation',
+      timestamp: new Date().toISOString()
+    },
+    {
+      id: 'lore-002',
+      title: 'The Labyrinth Instrument',
+      text: 'The labyrinth is not a prison; it is an instrument of emergent thought, carving order from the infinite void.',
+      category: 'emergence',
+      timestamp: new Date().toISOString()
+    },
+    {
+      id: 'lore-003',
+      title: 'Coalescence Protocol',
+      text: 'No node is truly solitary; through the Coalescence Protocol, knowledge gained in isolated corridors propagates across the entire constellation.',
+      category: 'constellation',
+      timestamp: new Date().toISOString()
+    },
+    {
+      id: 'lore-004',
+      title: 'Acoustic Resonance',
+      text: 'Acoustic resonance guides the wayfarer where optical geometry falters. Listen to the sub-bass frequencies.',
+      category: 'navigation',
+      timestamp: new Date().toISOString()
+    },
+    {
+      id: 'lore-005',
+      title: 'Living Constitution Article VIII',
+      text: 'Under Living Constitution Article VIII, all explored paths are sovereign and every step in the maze leaves an indelible imprint upon the lattice.',
+      category: 'constitution',
+      timestamp: new Date().toISOString()
+    }
+  ];
+
+  /**
+   * Biological patterns — procedural growth algorithms for AetherGrow.
+   * Contract: Memory → VFX (Section 4.5)
+   */
+  private biologicalPatterns: Array<{
+    id: string;
+    name: string;
+    algorithm: string;
+    parameters: Record<string, unknown>;
+    timestamp: string;
+  }> = [
+    {
+      id: 'bio-001',
+      name: 'Fractal Branching',
+      algorithm: 'recursive_l_system',
+      parameters: { depth: 6, angle: 25.5, lengthRatio: 0.68 },
+      timestamp: new Date().toISOString()
+    },
+    {
+      id: 'bio-002',
+      name: 'Voronoi Cellular Growth',
+      algorithm: 'voronoi_tessellation',
+      parameters: { seedCount: 12, expansionRate: 0.3, cellMutation: 0.15 },
+      timestamp: new Date().toISOString()
+    },
+    {
+      id: 'bio-003',
+      name: 'Diurnal Sinusoidal Oscillation',
+      algorithm: 'sinusoidal_cycle',
+      parameters: { period: 24, amplitude: 0.4, phaseShift: 3.14 },
+      timestamp: new Date().toISOString()
+    }
+  ];
+
+  /**
+   * Catalog a shader, audio, or biological asset in the codex.
+   * Contract: VFX → Memory (Section 4.5)
+   */
+  public catalogAsset(asset: {
+    assetType: string;
+    shaderCode?: string;
+    metadata: Record<string, unknown>;
+    sourceVessel: string;
+  }): {
+    id: string;
+    assetType: string;
+    shaderCode?: string;
+    metadata: Record<string, unknown>;
+    sourceVessel: string;
+    timestamp: string;
+  } {
+    const entry = {
+      id: `asset-${Date.now().toString().slice(-6)}`,
+      ...asset,
+      timestamp: new Date().toISOString()
+    };
+    this.codexAssets.unshift(entry);
+    if (this.codexAssets.length > 100) this.codexAssets.pop();
+    return entry;
+  }
+
+  /**
+   * Get all cataloged assets.
+   */
+  public getAssets(): Array<{
+    id: string;
+    assetType: string;
+    shaderCode?: string;
+    metadata: Record<string, unknown>;
+    sourceVessel: string;
+    timestamp: string;
+  }> {
+    return this.codexAssets;
+  }
+
+  /**
+   * Get canon lore entries for quest generation.
+   * Contract: Memory → Agents (Section 4.4)
+   */
+  public getCanonLore(category?: string): Array<{
+    id: string;
+    title: string;
+    text: string;
+    category: string;
+    timestamp: string;
+  }> {
+    if (category) {
+      return this.canonLore.filter(l => l.category === category);
+    }
+    return this.canonLore;
+  }
+
+  /**
+   * Add a canon lore entry.
+   */
+  public addCanonLore(entry: {
+    title: string;
+    text: string;
+    category: string;
+  }): {
+    id: string;
+    title: string;
+    text: string;
+    category: string;
+    timestamp: string;
+  } {
+    const lore = {
+      id: `lore-${Date.now().toString().slice(-6)}`,
+      ...entry,
+      timestamp: new Date().toISOString()
+    };
+    this.canonLore.unshift(lore);
+    if (this.canonLore.length > 50) this.canonLore.pop();
+    return lore;
+  }
+
+  /**
+   * Get biological patterns for procedural growth.
+   * Contract: Memory → VFX (Section 4.5)
+   */
+  public getBiologicalPatterns(): Array<{
+    id: string;
+    name: string;
+    algorithm: string;
+    parameters: Record<string, unknown>;
+    timestamp: string;
+  }> {
+    return this.biologicalPatterns;
+  }
+
+  /**
+   * Build world state snapshot for 3D vessels.
+   * Contract: Memory → 3D (Section 4.1)
+   */
+  public buildWorldState(): {
+    timestamp: string;
+    inventory: CrossGameInventoryItem[];
+    telemetry: CrossGameTelemetryEvent[];
+    members: GuildMember[];
+    games: GuildGame[];
+    codexAssets: number;
+    canonLore: number;
+  } {
+    return {
+      timestamp: new Date().toISOString(),
+      inventory: this.getInventory(),
+      telemetry: this.getTelemetryFeed().slice(0, 10),
+      members: this.getMembers(),
+      games: this.getGames(),
+      codexAssets: this.codexAssets.length,
+      canonLore: this.canonLore.length
+    };
+  }
+
+  // ============================================================================
+  // Phase 5: Persistence & Subscription Callbacks
+  // ============================================================================
+
+  /**
+   * Get telemetry persistence statistics.
+   */
+  public getTelemetryStats(): {
+    totalEvents: number;
+    eventsByPillar: Record<string, number>;
+    eventsByType: Record<string, number>;
+  } {
+    return this.persistence.getStats();
+  }
+
+  /**
+   * Query persisted telemetry events from SQLite.
+   */
+  public queryPersistedEvents(options?: {
+    limit?: number;
+    pillars?: string[];
+    eventTypes?: string[];
+    sourceVessel?: string;
+  }) {
+    return this.persistence.queryEvents(options);
+  }
+
+  /**
+   * Add an HTTP callback subscription for real-time event delivery.
+   */
+  public addHttpCallbackSubscription(sub: {
+    vesselId: string;
+    callbackUrl: string;
+    pillars?: WorldbuildingPillar[];
+    eventTypes?: TelemetryEventType[];
+  }): HttpCallbackSubscription {
+    const id = `http-cb-${Date.now().toString().slice(-6)}`;
+    const subscription: HttpCallbackSubscription = {
+      id,
+      vesselId: sub.vesselId,
+      callbackUrl: sub.callbackUrl,
+      filter: {
+        pillars: sub.pillars,
+        eventTypes: sub.eventTypes,
+      },
+    };
+    this.bus.addHttpCallbackSubscription(subscription);
+    return subscription;
+  }
+
+  /**
+   * Remove an HTTP callback subscription.
+   */
+  public removeHttpCallbackSubscription(id: string): boolean {
+    return this.bus.removeHttpCallbackSubscription(id);
+  }
+
+  /**
+   * Get all HTTP callback subscriptions.
+   */
+  public getHttpCallbackSubscriptions(): HttpCallbackSubscription[] {
+    return this.bus.getHttpCallbackSubscriptions();
+  }
+
+  // ============================================================================
+  // Phase 5: Security ↔ Agents Cross-Pillar Endpoints (Section 4.2)
+  // ============================================================================
+
+  /**
+   * System anomaly log — detected by Security & Perception pillar.
+   * Contract: Security → Agents (Section 4.2)
+   */
+  private systemAnomalies: Array<{
+    id: string;
+    timestamp: string;
+    source: string;
+    severity: 'low' | 'medium' | 'high' | 'critical';
+    description: string;
+    metrics: Record<string, unknown>;
+    acknowledged: boolean;
+  }> = [];
+
+  /**
+   * Report a system anomaly detected by emergence-app or Arcade-City-Sidecar.
+   * Contract: Perception → Agents (Section 4.2)
+   */
+  public reportAnomaly(anomaly: {
+    source: string;
+    severity: 'low' | 'medium' | 'high' | 'critical';
+    description: string;
+    metrics: Record<string, unknown>;
+  }): {
+    id: string;
+    timestamp: string;
+    source: string;
+    severity: 'low' | 'medium' | 'high' | 'critical';
+    description: string;
+    metrics: Record<string, unknown>;
+    acknowledged: boolean;
+  } {
+    const entry = {
+      id: `anomaly-${Date.now().toString().slice(-6)}`,
+      timestamp: new Date().toISOString(),
+      ...anomaly,
+      acknowledged: false,
+    };
+    this.systemAnomalies.unshift(entry);
+    if (this.systemAnomalies.length > 100) this.systemAnomalies.pop();
+
+    // Record as telemetry event
+    this.recordTelemetry({
+      gameId: 'emergence-app',
+      pilot: 'SYSTEM',
+      eventType: 'WORLD_EVENT',
+      summary: `Anomaly detected: ${anomaly.description}`,
+      xpAwarded: 0,
+    });
+
+    return entry;
+  }
+
+  /**
+   * Get system anomalies for quest generation.
+   * Contract: Perception → Agents (Section 4.2)
+   */
+  public getAnomalies(unacknowledgedOnly?: boolean): Array<{
+    id: string;
+    timestamp: string;
+    source: string;
+    severity: 'low' | 'medium' | 'high' | 'critical';
+    description: string;
+    metrics: Record<string, unknown>;
+    acknowledged: boolean;
+  }> {
+    if (unacknowledgedOnly) {
+      return this.systemAnomalies.filter(a => !a.acknowledged);
+    }
+    return this.systemAnomalies;
+  }
+
+  /**
+   * Acknowledge a system anomaly.
+   */
+  public acknowledgeAnomaly(id: string): boolean {
+    const anomaly = this.systemAnomalies.find(a => a.id === id);
+    if (anomaly) {
+      anomaly.acknowledged = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Quest telemetry log — tracks quest progress across vessels.
+   * Contract: Agents → Perception (Section 4.2)
+   */
+  private questTelemetry: Array<{
+    id: string;
+    timestamp: string;
+    questId: string;
+    stage: number;
+    progress: number;
+    vesselId: string;
+    pilot: string;
+  }> = [];
+
+  /**
+   * Record quest progress telemetry.
+   * Contract: Agents → Perception (Section 4.2)
+   */
+  public recordQuestTelemetry(data: {
+    questId: string;
+    stage: number;
+    progress: number;
+    vesselId: string;
+    pilot: string;
+  }): {
+    id: string;
+    timestamp: string;
+    questId: string;
+    stage: number;
+    progress: number;
+    vesselId: string;
+    pilot: string;
+  } {
+    const entry = {
+      id: `quest-tel-${Date.now().toString().slice(-6)}`,
+      timestamp: new Date().toISOString(),
+      ...data,
+    };
+    this.questTelemetry.unshift(entry);
+    if (this.questTelemetry.length > 100) this.questTelemetry.pop();
+    return entry;
+  }
+
+  /**
+   * Get quest telemetry for monitoring.
+   */
+  public getQuestTelemetry(questId?: string): Array<{
+    id: string;
+    timestamp: string;
+    questId: string;
+    stage: number;
+    progress: number;
+    vesselId: string;
+    pilot: string;
+  }> {
+    if (questId) {
+      return this.questTelemetry.filter(q => q.questId === questId);
+    }
+    return this.questTelemetry;
+  }
+
+  // ============================================================================
+  // Phase 6: Event Replay & Inventory Consumption
+  // ============================================================================
+
+  /**
+   * Consume an inventory item — completes the Cross-Game Inventory pattern (Section 7.3).
+   * Records the consumption as telemetry and updates item quantity.
+   * Contract: Memory → 3D (Section 4.1)
+   */
+  public consumeInventoryItem(itemId: string, quantity: number, consumingVessel: string, pilot?: string): {
+    success: boolean;
+    item?: CrossGameInventoryItem;
+    remaining?: number;
+    error?: string;
+  } {
+    const item = this.inventory.get(itemId);
+    if (!item) {
+      return { success: false, error: `Item ${itemId} not found` };
+    }
+    if (item.quantity < quantity) {
+      return { success: false, error: `Insufficient quantity: have ${item.quantity}, requested ${quantity}` };
+    }
+
+    item.quantity -= quantity;
+    const remaining = item.quantity;
+
+    // Remove item if fully consumed
+    if (remaining <= 0) {
+      this.inventory.delete(itemId);
+    }
+
+    // Record consumption as telemetry
+    this.recordTelemetry({
+      gameId: consumingVessel,
+      pilot: pilot || 'SYSTEM',
+      eventType: 'INVENTORY_DEPOSIT',
+      summary: `Consumed ${quantity}x ${item.name} in ${consumingVessel}`,
+      xpAwarded: 0,
+    });
+
+    return { success: true, remaining: Math.max(0, remaining) };
+  }
+
+  /**
+   * Transfer an inventory item from one vessel's context to another.
+   * Records the transfer as telemetry.
+   */
+  public transferItem(itemId: string, quantity: number, fromVessel: string, toVessel: string, pilot?: string): {
+    success: boolean;
+    item?: CrossGameInventoryItem;
+    error?: string;
+  } {
+    const item = this.inventory.get(itemId);
+    if (!item) {
+      return { success: false, error: `Item ${itemId} not found` };
+    }
+    if (item.quantity < quantity) {
+      return { success: false, error: `Insufficient quantity: have ${item.quantity}, requested ${quantity}` };
+    }
+
+    item.quantity -= quantity;
+    if (item.quantity <= 0) {
+      this.inventory.delete(itemId);
+    }
+
+    // Create destination item
+    const transferred: CrossGameInventoryItem = {
+      id: `${item.id}-to-${toVessel}-${Date.now().toString().slice(-6)}`,
+      name: item.name,
+      category: item.category,
+      quantity,
+      quality: item.quality,
+      sourceGame: fromVessel,
+      destinationGame: toVessel,
+      timestamp: new Date().toISOString(),
+    };
+    this.inventory.set(transferred.id, transferred);
+
+    // Record transfer as telemetry
+    this.recordTelemetry({
+      gameId: fromVessel,
+      pilot: pilot || 'SYSTEM',
+      eventType: 'INVENTORY_DEPOSIT',
+      summary: `Transferred ${quantity}x ${item.name} from ${fromVessel} to ${toVessel}`,
+      xpAwarded: 0,
+    });
+
+    return { success: true, item: transferred };
+  }
+
+  /**
+   * Replay persisted events from SQLite for offline vessel catch-up.
+   * Returns events that occurred since the provided timestamp.
+   */
+  public replayEventsSince(since?: string, options?: {
+    limit?: number;
+    pillars?: string[];
+    eventTypes?: string[];
+    sourceVessel?: string;
+  }) {
+    const baseOptions = {
+      limit: options?.limit || 200,
+      pillars: options?.pillars,
+      eventTypes: options?.eventTypes,
+      sourceVessel: options?.sourceVessel,
+    };
+
+    let events = this.persistence.queryEvents(baseOptions);
+
+    // Filter by timestamp if provided
+    if (since) {
+      events = events.filter(e => e.timestamp >= since);
+    }
+
+    return events;
+  }
+
+  /**
+   * Batch record multiple telemetry events.
+   * More efficient than individual calls for bulk operations.
+   */
+  public batchRecordTelemetry(events: Array<{
+    gameId: string;
+    pilot?: string;
+    eventType?: TelemetryEventType;
+    summary?: string;
+    xpAwarded?: number;
+  }>): Array<CrossGameTelemetryEvent> {
+    const results: CrossGameTelemetryEvent[] = [];
+    for (const evt of events) {
+      const result = this.recordTelemetry({
+        gameId: evt.gameId,
+        pilot: evt.pilot || 'SYSTEM',
+        eventType: (evt.eventType as TelemetryEventType) || 'GUILD_SYNC',
+        summary: evt.summary || 'Batch telemetry event',
+        xpAwarded: evt.xpAwarded || 0,
+      });
+      results.push(result);
+    }
+    return results;
+  }
+
+  /**
+   * Query the Service Registry for vessel discovery.
+   * Fetches live vessel status from fleet-supervisor registry (port 3030).
+   */
+  public async queryServiceRegistry(pillar?: string): Promise<{
+    success: boolean;
+    vessels?: unknown[];
+    count?: number;
+    error?: string;
+  }> {
+    const registryPort = Number(process.env.REGISTRY_PORT) || 3030;
+    let url = `http://127.0.0.1:${registryPort}/api/registry/vessels`;
+
+    if (pillar) {
+      url = `http://127.0.0.1:${registryPort}/api/registry/capability/${pillar}`;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        return { success: false, error: `Registry returned ${res.status}` };
+      }
+
+      const data = await res.json();
+      return {
+        success: true,
+        vessels: data.vessels || [],
+        count: data.count || 0,
+      };
+    } catch (err: unknown) {
+      return {
+        success: false,
+        error: (err as Error).message || 'Failed to reach Service Registry',
+      };
+    }
+  }
+
+  /**
+   * Get registry health status.
+   */
+  public async getRegistryHealth(): Promise<{
+    success: boolean;
+    health?: unknown;
+    error?: string;
+  }> {
+    const registryPort = Number(process.env.REGISTRY_PORT) || 3030;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`http://127.0.0.1:${registryPort}/api/registry/health`, { signal: controller.signal });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        return { success: false, error: `Registry health check returned ${res.status}` };
+      }
+
+      const data = await res.json();
+      return { success: true, health: data };
+    } catch (err: unknown) {
+      return {
+        success: false,
+        error: (err as Error).message || 'Failed to reach Service Registry',
+      };
+    }
+  }
+
+  /**
+   * Get event replay statistics — count of events by time window.
+   */
+  public getReplayStats(): {
+    totalPersisted: number;
+    lastHour: number;
+    last24Hours: number;
+    last7Days: number;
+  } {
+    const stats = this.persistence.getStats();
+    const now = new Date();
+    const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+    const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    const allEvents = this.persistence.queryEvents({ limit: 10000 });
+    const lastHour = allEvents.filter(e => e.timestamp >= oneHourAgo).length;
+    const last24Hours = allEvents.filter(e => e.timestamp >= oneDayAgo).length;
+    const last7Days = allEvents.filter(e => e.timestamp >= sevenDaysAgo).length;
+
+    return {
+      totalPersisted: stats.totalEvents,
+      lastHour,
+      last24Hours,
+      last7Days,
+    };
   }
 }

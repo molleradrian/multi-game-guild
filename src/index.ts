@@ -6,6 +6,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 import http from 'node:http';
 import { GuildManager } from './guild.js';
+import { SubscriptionFilter } from './telemetry-bus.js';
+import { WorldbuildingPillar, TelemetryEventType } from 'aetherium-shared-types';
 
 const PORT = Number(process.env.PORT) || 3023;
 const guild = new GuildManager();
@@ -174,8 +176,49 @@ const server = http.createServer(async (req, res) => {
       status: 'ok',
       service: 'multi-game-guild',
       registeredGames: guild.getGames().length,
-      port: PORT
+      port: PORT,
+      economy: {
+        inventoryCount: guild.getInventory().length
+      }
     }));
+  }
+
+  if (url === '/api/economy/inventory' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      status: 'ok',
+      inventory: guild.getInventory(),
+      timestamp: new Date().toISOString()
+    }));
+  }
+
+  if (url === '/api/economy/deposit' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const item = JSON.parse(body || '{}');
+        if (!item.id || !item.name) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Item id and name are required' }));
+        }
+        const saved = guild.addInventoryItem({
+          id: item.id,
+          name: item.name,
+          category: item.category || 'botany',
+          quantity: Number(item.quantity) || 1,
+          quality: item.quality || 'Common',
+          sourceGame: item.sourceGame || 'seedlands',
+          timestamp: new Date().toISOString()
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, item: saved, inventory: guild.getInventory() }));
+      } catch (err: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: err?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
   }
 
   if (url === '/api/games' && req.method === 'GET') {
@@ -192,6 +235,660 @@ const server = http.createServer(async (req, res) => {
       games: enriched,
       members: guild.getMembers(),
       telemetry: guild.getTelemetryFeed()
+    }));
+  }
+
+  // Subscribe to telemetry events (POST)
+  if (url === '/api/telemetry/subscribe' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        const filter: SubscriptionFilter = {};
+        if (parsed.pillars && Array.isArray(parsed.pillars)) {
+          filter.pillars = parsed.pillars;
+        }
+        if (parsed.eventTypes && Array.isArray(parsed.eventTypes)) {
+          filter.eventTypes = parsed.eventTypes;
+        }
+        const subscriberId = parsed.subscriberId || `http-${Date.now()}`;
+        const bus = guild.getTelemetryBus();
+
+        // Return buffered events matching the filter and confirm subscription
+        const buffered = bus.getBufferedEvents(filter);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          subscriberId,
+          filter,
+          bufferedEvents: buffered,
+          bufferedCount: buffered.length,
+          totalSubscribers: bus.getSubscriberCount(),
+          note: 'For real-time streaming, connect via WebSocket: ws://localhost:3023/ws/telemetry'
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Get buffered telemetry events with optional filter (GET)
+  if (url.startsWith('/api/telemetry/events') && req.method === 'GET') {
+    const bus = guild.getTelemetryBus();
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const pillarsParam = searchParams.get('pillars');
+    const eventTypesParam = searchParams.get('eventTypes');
+
+    const filter: SubscriptionFilter = {};
+    if (pillarsParam) {
+      filter.pillars = pillarsParam.split(',').map(p => p.trim()) as WorldbuildingPillar[];
+    }
+    if (eventTypesParam) {
+      filter.eventTypes = eventTypesParam.split(',').map(e => e.trim()) as TelemetryEventType[];
+    }
+
+    const events = filter.pillars || filter.eventTypes
+      ? bus.getBufferedEvents(filter)
+      : bus.getAllBufferedEvents();
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      status: 'ok',
+      events,
+      count: events.length,
+      subscriberCount: bus.getSubscriberCount()
+    }));
+  }
+
+  // Resolve pillar for a game ID (GET)
+  if (url.startsWith('/api/telemetry/pillar') && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const gameId = searchParams.get('gameId');
+
+    if (!gameId) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'gameId query parameter is required' }));
+    }
+
+    const pillar = guild.resolvePillar(gameId);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ gameId, pillar }));
+  }
+
+  // ============================================================================
+  // Cross-Pillar Endpoints — Phase 4
+  // ============================================================================
+
+  // Memory → 3D: World state snapshot for Seedlands and other 3D vessels
+  // Contract: Section 4.1 (Memory & Knowledge ↔ Cross-Platform 3D)
+  if (url === '/api/world/state' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', async () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        const worldState = guild.buildWorldState();
+        
+        // If a target vessel is specified, forward the world state to it
+        if (parsed.targetVessel) {
+          const targetPort = parsed.targetPort || 3029;
+          try {
+            await fetch(`http://127.0.0.1:${targetPort}/api/world/state`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(worldState)
+            }).catch(() => {});
+          } catch {}
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          worldState,
+          targetVessel: parsed.targetVessel || null,
+          forwarded: !!parsed.targetVessel
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Memory → 3D: GET world state without forwarding
+  if (url === '/api/world/state' && req.method === 'GET') {
+    const worldState = guild.buildWorldState();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      worldState
+    }));
+  }
+
+  // VFX → Memory: Catalog a shader, audio, or biological asset
+  // Contract: Section 4.5 (Visual Effects ↔ Memory & Knowledge)
+  if (url === '/api/codex/asset' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.assetType || !parsed.sourceVessel) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'assetType and sourceVessel are required' }));
+        }
+        const asset = guild.catalogAsset({
+          assetType: parsed.assetType,
+          shaderCode: parsed.shaderCode,
+          metadata: parsed.metadata || {},
+          sourceVessel: parsed.sourceVessel
+        });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          asset,
+          totalAssets: guild.getAssets().length
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Get cataloged assets
+  if (url === '/api/codex/asset' && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const assetType = searchParams.get('assetType');
+    
+    let assets = guild.getAssets();
+    if (assetType) {
+      assets = assets.filter(a => a.assetType === assetType);
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      assets,
+      count: assets.length
+    }));
+  }
+
+  // Memory → VFX: Get biological patterns for AetherGrow
+  // Contract: Section 4.5 (Visual Effects ↔ Memory & Knowledge)
+  if (url === '/api/codex/biology' && req.method === 'GET') {
+    const patterns = guild.getBiologicalPatterns();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      biologicalPatterns: patterns,
+      count: patterns.length
+    }));
+  }
+
+  // Memory → Agents: Get canon lore for quest generation
+  // Contract: Section 4.4 (Autonomous Agents ↔ Memory & Knowledge)
+  if (url === '/api/canon/lore' && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const category = searchParams.get('category');
+    
+    const lore = guild.getCanonLore(category || undefined);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      loreEntries: lore,
+      count: lore.length,
+      category: category || 'all'
+    }));
+  }
+
+  // Add canon lore entry
+  if (url === '/api/canon/lore' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.title || !parsed.text) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'title and text are required' }));
+        }
+        const lore = guild.addCanonLore({
+          title: parsed.title,
+          text: parsed.text,
+          category: parsed.category || 'general'
+        });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          lore,
+          totalLore: guild.getCanonLore().length
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // ============================================================================
+  // Phase 5: Persistence & Subscription Callbacks
+  // ============================================================================
+
+  // Get telemetry persistence statistics
+  if (url === '/api/telemetry/stats' && req.method === 'GET') {
+    const stats = guild.getTelemetryStats();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      stats,
+      persistence: 'sqlite'
+    }));
+  }
+
+  // Query persisted telemetry events from SQLite
+  if (url.startsWith('/api/telemetry/persisted') && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const limit = searchParams.get('limit');
+    const pillarsParam = searchParams.get('pillars');
+    const eventTypesParam = searchParams.get('eventTypes');
+    const sourceVessel = searchParams.get('sourceVessel');
+
+    const events = guild.queryPersistedEvents({
+      limit: limit ? Number(limit) : 50,
+      pillars: pillarsParam ? pillarsParam.split(',') : undefined,
+      eventTypes: eventTypesParam ? eventTypesParam.split(',') : undefined,
+      sourceVessel: sourceVessel || undefined,
+    });
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      events,
+      count: events.length,
+      source: 'sqlite'
+    }));
+  }
+
+  // Add HTTP callback subscription
+  if (url === '/api/telemetry/callback' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.vesselId || !parsed.callbackUrl) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'vesselId and callbackUrl are required' }));
+        }
+        const sub = guild.addHttpCallbackSubscription({
+          vesselId: parsed.vesselId,
+          callbackUrl: parsed.callbackUrl,
+          pillars: parsed.pillars,
+          eventTypes: parsed.eventTypes,
+        });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          subscription: sub,
+          totalSubscriptions: guild.getHttpCallbackSubscriptions().length
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Get HTTP callback subscriptions
+  if (url === '/api/telemetry/callback' && req.method === 'GET') {
+    const subs = guild.getHttpCallbackSubscriptions();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      subscriptions: subs,
+      count: subs.length
+    }));
+  }
+
+  // Remove HTTP callback subscription
+  if (url.startsWith('/api/telemetry/callback') && req.method === 'DELETE') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const id = searchParams.get('id');
+
+    if (!id) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'id query parameter is required' }));
+    }
+
+    const removed = guild.removeHttpCallbackSubscription(id);
+    if (!removed) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Subscription not found' }));
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      removed: id
+    }));
+  }
+
+  // ============================================================================
+  // Phase 5: Security ↔ Agents Cross-Pillar Endpoints (Section 4.2)
+  // ============================================================================
+
+  // Report a system anomaly (Perception → Agents)
+  if (url === '/api/anomaly/report' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.source || !parsed.severity || !parsed.description) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'source, severity, and description are required' }));
+        }
+        const anomaly = guild.reportAnomaly({
+          source: parsed.source,
+          severity: parsed.severity,
+          description: parsed.description,
+          metrics: parsed.metrics || {},
+        });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          anomaly,
+          totalAnomalies: guild.getAnomalies().length
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Get system anomalies for quest generation
+  if (url === '/api/anomaly/list' && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const unacknowledged = searchParams.get('unacknowledged') === 'true';
+
+    const anomalies = guild.getAnomalies(unacknowledged);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      anomalies,
+      count: anomalies.length,
+      filter: unacknowledged ? 'unacknowledged' : 'all'
+    }));
+  }
+
+  // Acknowledge a system anomaly
+  if (url === '/api/anomaly/acknowledge' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.id) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'id is required' }));
+        }
+        const acknowledged = guild.acknowledgeAnomaly(parsed.id);
+        if (!acknowledged) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Anomaly not found' }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          acknowledged: parsed.id
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Record quest progress telemetry (Agents → Perception)
+  if (url === '/api/telemetry/quest' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.questId || !parsed.vesselId) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'questId and vesselId are required' }));
+        }
+        const entry = guild.recordQuestTelemetry({
+          questId: parsed.questId,
+          stage: Number(parsed.stage) || 1,
+          progress: Number(parsed.progress) || 0,
+          vesselId: parsed.vesselId,
+          pilot: parsed.pilot || 'AETH-PRIME',
+        });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          entry,
+          totalEntries: guild.getQuestTelemetry(parsed.questId).length
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Get quest telemetry
+  if (url === '/api/telemetry/quest' && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const questId = searchParams.get('questId');
+
+    const entries = guild.getQuestTelemetry(questId || undefined);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      entries,
+      count: entries.length,
+      questId: questId || 'all'
+    }));
+  }
+
+  // ============================================================================
+  // Phase 6: Event Replay & Inventory Consumption
+  // ============================================================================
+
+  // Consume an inventory item — completes Cross-Game Inventory pattern (Section 7.3)
+  if (url === '/api/economy/consume' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.itemId || !parsed.consumingVessel) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'itemId and consumingVessel are required' }));
+        }
+        const result = guild.consumeInventoryItem(
+          parsed.itemId,
+          Number(parsed.quantity) || 1,
+          parsed.consumingVessel,
+          parsed.pilot
+        );
+        if (!result.success) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(result));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          ...result,
+          inventory: guild.getInventory()
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Transfer an inventory item between vessels
+  if (url === '/api/economy/transfer' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.itemId || !parsed.fromVessel || !parsed.toVessel) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'itemId, fromVessel, and toVessel are required' }));
+        }
+        const result = guild.transferItem(
+          parsed.itemId,
+          Number(parsed.quantity) || 1,
+          parsed.fromVessel,
+          parsed.toVessel,
+          parsed.pilot
+        );
+        if (!result.success) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(result));
+        }
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          ...result,
+          inventory: guild.getInventory()
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Replay persisted events for offline vessel catch-up
+  if (url.startsWith('/api/telemetry/replay') && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const since = searchParams.get('since');
+    const limit = searchParams.get('limit');
+    const pillarsParam = searchParams.get('pillars');
+    const eventTypesParam = searchParams.get('eventTypes');
+    const sourceVessel = searchParams.get('sourceVessel');
+
+    const events = guild.replayEventsSince(since || undefined, {
+      limit: limit ? Number(limit) : 200,
+      pillars: pillarsParam ? pillarsParam.split(',') : undefined,
+      eventTypes: eventTypesParam ? eventTypesParam.split(',') : undefined,
+      sourceVessel: sourceVessel || undefined,
+    });
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      events,
+      count: events.length,
+      since: since || 'all',
+      source: 'sqlite'
+    }));
+  }
+
+  // Batch record multiple telemetry events
+  if (url === '/api/telemetry/batch' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '[]');
+        if (!Array.isArray(parsed) || parsed.length === 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'events array is required and must not be empty' }));
+        }
+        if (parsed.length > 50) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Maximum 50 events per batch' }));
+        }
+        const results = guild.batchRecordTelemetry(parsed);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          events: results,
+          count: results.length
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Query Service Registry for vessel discovery
+  if (url.startsWith('/api/registry') && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const pillar = searchParams.get('pillar');
+
+    (async () => {
+      const result = await guild.queryServiceRegistry(pillar || undefined);
+      res.writeHead(result.success ? 200 : 502, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        success: result.success,
+        vessels: result.vessels,
+        count: result.count,
+        error: result.error,
+        source: 'service-registry',
+        registryPort: Number(process.env.REGISTRY_PORT) || 3030
+      }));
+    })();
+    return;
+  }
+
+  // Get Service Registry health
+  if (url === '/api/registry/health' && req.method === 'GET') {
+    (async () => {
+      const result = await guild.getRegistryHealth();
+      res.writeHead(result.success ? 200 : 502, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        success: result.success,
+        health: result.health,
+        error: result.error,
+        source: 'service-registry'
+      }));
+    })();
+    return;
+  }
+
+  // Get event replay statistics
+  if (url === '/api/telemetry/replay/stats' && req.method === 'GET') {
+    const stats = guild.getReplayStats();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      stats,
+      source: 'sqlite'
     }));
   }
 
@@ -255,6 +952,10 @@ const server = http.createServer(async (req, res) => {
   res.end(renderDashboardHtml());
 });
 
+// Initialize WebSocket server for real-time telemetry streaming
+guild.getTelemetryBus().initWebSocketServer(server, PORT);
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`=== Aetherium Multi-Game Guild Hub online at http://localhost:${PORT} ===`);
+  console.log(`=== Telemetry WebSocket available at ws://localhost:${PORT}/ws/telemetry ===`);
 });

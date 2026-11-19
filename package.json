@@ -18,7 +18,13 @@
   ],
   "author": "Aetherium Nexus",
   "license": "MIT",
-  "dependencies": {},
+  "dependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/ws": "^8.18.2",
+    "aetherium-shared-types": "file:../aetherium-shared-types",
+    "better-sqlite3": "^13.2.0",
+    "ws": "^8.23.0"
+  },
   "devDependencies": {
     "@types/node": "^22.14.0",
     "tsx": "^4.19.3",
