@@ -5,9 +5,15 @@ import {
   VesselStatus,
   WorldbuildingPillar,
   WorldbuildingTelemetryEvent,
+  HealthStatusChangeEvent,
+  MetricsSnapshot,
+  RateLimitConfig,
+  RateLimitStatus,
 } from 'aetherium-shared-types';
 import { TelemetryBus, SubscriptionFilter, HttpCallbackSubscription } from './telemetry-bus.js';
 import { TelemetryPersistence } from './persistence.js';
+import { HealthMonitor } from './health-monitor.js';
+import { RateLimiter } from './rate-limiter.js';
 
 export interface GuildMember {
   id: string;
@@ -66,11 +72,20 @@ export class GuildManager {
   private inventory: Map<string, CrossGameInventoryItem> = new Map();
   private bus: TelemetryBus;
   private persistence: TelemetryPersistence;
+  private healthMonitor: HealthMonitor;
+  private rateLimiter: RateLimiter;
 
   constructor() {
     this.bus = new TelemetryBus();
     this.persistence = new TelemetryPersistence();
     this.persistence.init();
+    this.healthMonitor = new HealthMonitor();
+    this.rateLimiter = new RateLimiter({
+      maxRequests: 60,
+      windowMs: 60000,
+      enabled: true,
+      endpoints: [],
+    });
 
     // Wire persistence callback to telemetry bus
     this.bus.setPersistenceCallback((event) => {
@@ -100,6 +115,21 @@ export class GuildManager {
         subscribedEventTypes: sub.filter.eventTypes?.map((e: TelemetryEventType) => e) || [],
       });
     });
+
+    // Wire health status change events to telemetry
+    this.healthMonitor.onStatusChange((event: HealthStatusChangeEvent) => {
+      this.recordTelemetry({
+        gameId: event.vesselId,
+        pilot: 'SYSTEM',
+        eventType: 'WORLD_EVENT',
+        summary: `Health status change: ${event.vesselId} ${event.previousStatus} → ${event.newStatus} (${event.reason})`,
+        xpAwarded: 0,
+      });
+    });
+
+    // Wire health check into telemetry bus — skip forwarding to STANDBY vessels (Section 9.2)
+    this.bus.setHealthCheckFn((vesselId: string) => this.healthMonitor.isForwardingSuspended(vesselId));
+
     const defaultGames: GuildGame[] = [
       {
         id: 'mazelet',
@@ -262,6 +292,18 @@ export class GuildManager {
     for (const g of defaultGames) {
       this.registerGame(g);
     }
+
+    // Register all vessels with the health monitor
+    for (const g of defaultGames) {
+      const pillar = gamePillarMap[g.id] || 'MEMORY_KNOWLEDGE';
+      this.healthMonitor.registerVessel({
+        vesselId: g.id,
+        port: g.port,
+        healthPath: g.healthPath,
+        primaryPillar: pillar,
+      });
+    }
+    this.healthMonitor.start();
 
     this.addMember({
       id: 'commander-01',
@@ -1057,6 +1099,171 @@ export class GuildManager {
       lastHour,
       last24Hours,
       last7Days,
+    };
+  }
+
+  // ============================================================================
+  // Phase 7: Automated Health Monitoring & Failover (Section 9.2)
+  // ============================================================================
+
+  /**
+   * Get the health monitor instance.
+   */
+  public getHealthMonitor(): HealthMonitor {
+    return this.healthMonitor;
+  }
+
+  /**
+   * Get fleet-wide health snapshot.
+   * Implements Section 9.2: Health Check Fallback.
+   */
+  public getFleetHealthSnapshot() {
+    return this.healthMonitor.getFleetSnapshot();
+  }
+
+  /**
+   * Get health status for a specific vessel.
+   */
+  public getVesselHealth(vesselId: string) {
+    return this.healthMonitor.getVesselHealth(vesselId);
+  }
+
+  /**
+   * Get all vessel health statuses.
+   */
+  public getAllVesselHealth() {
+    return this.healthMonitor.getAllHealthStatus();
+  }
+
+  /**
+   * Check if event forwarding is suspended for a vessel.
+   * Used by TelemetryBus to skip STANDBY/OFFLINE vessels.
+   */
+  public isForwardingSuspended(vesselId: string): boolean {
+    return this.healthMonitor.isForwardingSuspended(vesselId);
+  }
+
+  /**
+   * Get vessels that are currently accepting events.
+   */
+  public getActiveVessels(): string[] {
+    return this.healthMonitor.getActiveVessels();
+  }
+
+  /**
+   * Manually override a vessel's health status.
+   */
+  public overrideVesselStatus(vesselId: string, status: 'ONLINE' | 'STANDBY' | 'OFFLINE'): boolean {
+    return this.healthMonitor.overrideStatus(vesselId, status);
+  }
+
+  /**
+   * Get health monitor configuration.
+   */
+  public getHealthMonitorConfig() {
+    return this.healthMonitor.getConfig();
+  }
+
+  /**
+   * Update health monitor configuration.
+   */
+  public updateHealthMonitorConfig(config: {
+    probeIntervalMs?: number;
+    probeTimeoutMs?: number;
+    failureThreshold?: number;
+    recoveryThreshold?: number;
+  }): void {
+    this.healthMonitor.updateConfig(config);
+  }
+
+  /**
+   * Get health status change event log.
+   */
+  public getHealthStatusChangeLog(limit?: number) {
+    return this.healthMonitor.getStatusChangeLog(limit);
+  }
+
+  // ============================================================================
+  // Phase 8: Security & Observability Hardening
+  // ============================================================================
+
+  /**
+   * Get the rate limiter instance.
+   */
+  public getRateLimiter(): RateLimiter {
+    return this.rateLimiter;
+  }
+
+  /**
+   * Check if a request should be rate limited.
+   */
+  public isRateLimitAllowed(source: string, endpoint: string): boolean {
+    return this.rateLimiter.isAllowed(source, endpoint);
+  }
+
+  /**
+   * Get rate limit configuration.
+   */
+  public getRateLimitConfig() {
+    return this.rateLimiter.getConfig();
+  }
+
+  /**
+   * Update rate limit configuration at runtime.
+   */
+  public updateRateLimitConfig(config: Partial<RateLimitConfig>): void {
+    this.rateLimiter.updateConfig(config);
+  }
+
+  /**
+   * Get rate limit status for a source.
+   */
+  public getRateLimitStatus(source: string) {
+    return this.rateLimiter.getStatus(source);
+  }
+
+  /**
+   * Get all rate limit statuses.
+   */
+  public getAllRateLimitStatuses(): RateLimitStatus[] {
+    return this.rateLimiter.getAllStatuses();
+  }
+
+  /**
+   * Get rate limit violation count.
+   */
+  public getRateLimitViolations(): number {
+    return this.rateLimiter.getViolationCount();
+  }
+
+  /**
+   * Build a unified metrics snapshot aggregating all subsystems.
+   * Implements Section 10.3 observability foundation.
+   */
+  public getMetricsSnapshot(): MetricsSnapshot {
+    const stats = this.persistence.getStats();
+    const replayStats = this.getReplayStats();
+    const healthSnapshot = this.healthMonitor.getFleetSnapshot();
+    const anomalies = this.getAnomalies(true);
+    const questEntries = this.questTelemetry;
+    const uniqueQuests = new Set(questEntries.map(q => q.questId));
+
+    return {
+      timestamp: new Date().toISOString(),
+      totalEvents: stats.totalEvents,
+      eventsByPillar: stats.eventsByPillar,
+      eventsByType: stats.eventsByType,
+      eventsLastHour: replayStats.lastHour,
+      eventsLast24Hours: replayStats.last24Hours,
+      fleetCoherence: healthSnapshot.coherence,
+      onlineVessels: healthSnapshot.onlineCount,
+      totalVessels: healthSnapshot.totalVessels,
+      inventoryCount: this.getInventory().length,
+      activeSubscriptions: this.getHttpCallbackSubscriptions().length,
+      unacknowledgedAnomalies: anomalies.length,
+      activeQuests: uniqueQuests.size,
+      websocketSubscribers: this.bus.getSubscriberCount(),
+      rateLimitViolations: this.rateLimiter.getViolationCount(),
     };
   }
 }

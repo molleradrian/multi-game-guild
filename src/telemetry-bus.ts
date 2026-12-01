@@ -41,6 +41,7 @@ export interface TelemetrySubscriber {
 export type PersistenceCallback = (event: Record<string, any>) => void;
 export type CallbackStoreCallback = (sub: HttpCallbackSubscription) => void;
 export type CallbackQueryCallback = () => HttpCallbackSubscription[];
+export type HealthCheckFn = (vesselId: string) => boolean;
 
 export class TelemetryBus {
   private subscribers: Map<string, TelemetrySubscriber> = new Map();
@@ -51,6 +52,7 @@ export class TelemetryBus {
   private onPersist?: PersistenceCallback;
   private onStoreCallback?: CallbackStoreCallback;
   private queryCallbacks?: CallbackQueryCallback;
+  private isForwardingSuspended?: HealthCheckFn;
 
   /**
    * Initialize WebSocket server for real-time event streaming.
@@ -207,6 +209,15 @@ export class TelemetryBus {
   }
 
   /**
+   * Set a health check function to determine if forwarding is suspended for a vessel.
+   * When set, HTTP callbacks for suspended vessels will be skipped.
+   * Implements Section 9.2: Health Check Fallback.
+   */
+  public setHealthCheckFn(fn: HealthCheckFn): void {
+    this.isForwardingSuspended = fn;
+  }
+
+  /**
    * Add an HTTP callback subscription.
    */
   public addHttpCallbackSubscription(sub: HttpCallbackSubscription): void {
@@ -239,12 +250,17 @@ export class TelemetryBus {
 
   /**
    * Dispatch an event to HTTP callback subscribers.
+   * Skips subscribers whose vessels have suspended forwarding (Section 9.2).
    */
   public dispatchToHttpCallbacks(event: Record<string, any>): void {
     const pillar = event.pillar as WorldbuildingPillar | undefined;
     const eventType = event.eventType as TelemetryEventType | undefined;
 
     for (const sub of this.httpCallbackSubs) {
+      // Skip if health check says forwarding is suspended for this vessel
+      if (this.isForwardingSuspended && this.isForwardingSuspended(sub.vesselId)) {
+        continue;
+      }
       if (this.matchesFilter(pillar, eventType, sub.filter)) {
         this.fireAndForgetPost(sub.callbackUrl, event);
       }

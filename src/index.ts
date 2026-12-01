@@ -892,6 +892,247 @@ const server = http.createServer(async (req, res) => {
     }));
   }
 
+  // ============================================================================
+  // Phase 7: Automated Health Monitoring & Failover (Section 9.2)
+  // ============================================================================
+
+  // Fleet-wide health snapshot
+  if (url === '/api/health/fleet' && req.method === 'GET') {
+    const snapshot = guild.getFleetHealthSnapshot();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      snapshot,
+      source: 'health-monitor'
+    }));
+  }
+
+  // Individual vessel health status
+  if (url.startsWith('/api/health/vessel') && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const vesselId = searchParams.get('id');
+
+    if (!vesselId) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'id query parameter is required' }));
+    }
+
+    const health = guild.getVesselHealth(vesselId);
+    if (!health) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: `Vessel ${vesselId} not found` }));
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      health,
+      source: 'health-monitor'
+    }));
+  }
+
+  // All vessel health statuses
+  if (url === '/api/health/all' && req.method === 'GET') {
+    const allHealth = guild.getAllVesselHealth();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      vessels: allHealth,
+      count: allHealth.length,
+      source: 'health-monitor'
+    }));
+  }
+
+  // Active vessels (accepting events)
+  if (url === '/api/health/active' && req.method === 'GET') {
+    const active = guild.getActiveVessels();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      vessels: active,
+      count: active.length,
+      source: 'health-monitor'
+    }));
+  }
+
+  // Override vessel status (admin)
+  if (url === '/api/health/override' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (!parsed.vesselId || !parsed.status) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'vesselId and status are required' }));
+        }
+        const validStatuses = ['ONLINE', 'STANDBY', 'OFFLINE'];
+        if (!validStatuses.includes(parsed.status)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: `status must be one of: ${validStatuses.join(', ')}` }));
+        }
+        const success = guild.overrideVesselStatus(parsed.vesselId, parsed.status);
+        if (!success) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: `Vessel ${parsed.vesselId} not found` }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          vesselId: parsed.vesselId,
+          newStatus: parsed.status,
+          source: 'health-monitor'
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Health monitor configuration
+  if (url === '/api/health/config' && req.method === 'GET') {
+    const config = guild.getHealthMonitorConfig();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      config,
+      source: 'health-monitor'
+    }));
+  }
+
+  // Update health monitor configuration
+  if (url === '/api/health/config' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        guild.updateHealthMonitorConfig(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          config: guild.getHealthMonitorConfig(),
+          source: 'health-monitor'
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Health status change log
+  if (url.startsWith('/api/health/log') && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const limit = searchParams.get('limit');
+    const log = guild.getHealthStatusChangeLog(limit ? Number(limit) : undefined);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      events: log,
+      count: log.length,
+      source: 'health-monitor'
+    }));
+  }
+
+  // ============================================================================
+  // Phase 8: Security & Observability Hardening
+  // ============================================================================
+
+  // Unified metrics snapshot — aggregates all subsystems
+  if (url === '/api/metrics' && req.method === 'GET') {
+    const snapshot = guild.getMetricsSnapshot();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      metrics: snapshot,
+      source: 'unified-metrics'
+    }));
+  }
+
+  // Rate limit configuration
+  if (url === '/api/rate-limit/config' && req.method === 'GET') {
+    const config = guild.getRateLimitConfig();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      config,
+      source: 'rate-limiter'
+    }));
+  }
+
+  // Update rate limit configuration
+  if (url === '/api/rate-limit/config' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        guild.updateRateLimitConfig(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: true,
+          config: guild.getRateLimitConfig(),
+          source: 'rate-limiter'
+        }));
+      } catch (e: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: e?.message || 'Invalid JSON' }));
+      }
+    });
+    return;
+  }
+
+  // Rate limit status for a source
+  if (url.startsWith('/api/rate-limit/status') && req.method === 'GET') {
+    const fullUrl = req.url || '/';
+    const searchParams = new URL(fullUrl, `http://localhost:${PORT}`).searchParams;
+    const source = searchParams.get('source');
+
+    if (!source) {
+      // Return all statuses if no source specified
+      const allStatuses = guild.getAllRateLimitStatuses();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        success: true,
+        statuses: allStatuses,
+        count: allStatuses.length,
+        violations: guild.getRateLimitViolations(),
+        source: 'rate-limiter'
+      }));
+    }
+
+    const status = guild.getRateLimitStatus(source);
+    if (!status) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: `No rate limit data for source ${source}` }));
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      success: true,
+      status,
+      violations: guild.getRateLimitViolations(),
+      source: 'rate-limiter'
+    }));
+  }
+
+  // Apply rate limiting check for POST endpoints
+  const clientIp = (req.socket.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '');
+  if (req.method === 'POST' && !guild.isRateLimitAllowed(clientIp, url)) {
+    res.writeHead(429, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      error: 'Rate limit exceeded',
+      retryAfter: Math.ceil(guild.getRateLimitConfig().windowMs / 1000),
+      source: 'rate-limiter'
+    }));
+  }
+
   if (url === '/api/telemetry/sync' && req.method === 'POST') {
     let body = '';
     req.on('data', chunk => { body += chunk; });
